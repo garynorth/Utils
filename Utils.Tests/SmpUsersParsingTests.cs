@@ -46,4 +46,23 @@ public class SmpUsersParsingTests
     {
         Assert.Equal(0, SmpUsersClient.ExtractPidFromLine("USER1 Foreground 12 34", _ => false));
     }
+
+    [Fact]
+    public void InstanceNameWiderThanColumn_StillParsesIdColumn()
+    {
+        // Captured from "smp -users -instance CHEVRONAPAC": the 11-char instance name runs into the
+        // SM User column with no space, but the later columns stay at the same positions.
+        string background = "    1 Background CHEVRONAPACBACKGROUND DellXPS16       SYSTEM             26432";
+        string foreground = "    1 Foreground CHEVRONAPACSYSTEM     DellXPS16       SYSTEM             26433";
+
+        Assert.Equal(79, background.Length);
+        Assert.Equal(new HashSet<int> { 26433 },
+            SmpUsersClient.ParseActivePids(background + "\r\n" + foreground + "\r\n", _ => false));
+    }
+
+    [Fact]
+    public void NoUsersMessage_ReturnsEmpty()
+    {
+        Assert.Empty(SmpUsersClient.ParseActivePids("There are no SampleManager users\r\n", _ => true));
+    }
 }
