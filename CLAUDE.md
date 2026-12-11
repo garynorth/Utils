@@ -30,12 +30,15 @@ Reaper__EnableKill=false Reaper__IdleInterval=00:00:10 Reaper__ScanInterval=00:0
 ```
 Without elevation, the real server host (running in session 0 under the SampleManager service) gives "Access is denied". For an end-to-end test, copy `PING.EXE` to e.g. `ReaperTestHost.exe`, run it with `-n 200 127.0.0.1`, and set `Reaper__ProcessName=ReaperTestHost`. The copy must sit in a configured `ExeFolder` (override with `Reaper__Instances__0__Name` / `Reaper__Instances__0__ExeFolder`) next to an `smp.exe`. A fake smp that prints the real column layout lets you test multi-instance cases and `ActiveSession` protection without touching the real server.
 
-Deploy (elevated):
+Deploy with the scripts in `deploy/` (Windows PowerShell 5.1, run from an Administrator PowerShell on the app server):
 ```
-dotnet publish -c Release -o <dir>
-sc.exe create SampleManagerZombieReaper binPath= "<dir>\SampleManagerZombieReaper.exe" start= auto
-sc.exe start SampleManagerZombieReaper
+powershell -ExecutionPolicy Bypass -File deploy\install.ps1 -ListInstances            # no admin; checks smp per instance
+powershell -ExecutionPolicy Bypass -File deploy\install.ps1 -Instances QUIDEL,AMGEN    # build + install, always EnableKill=false
+powershell -ExecutionPolicy Bypass -File deploy\upgrade.ps1                            # after git pull; keeps appsettings.json and logs
+powershell -ExecutionPolicy Bypass -File deploy\uninstall.ps1 [-KeepFiles]
 ```
+Installs to `C:\Program Files\SampleManagerZombieReaper` (admin-only, since the service runs as LocalSystem). The repo's `appsettings.json` lists QUIDEL with `EnableKill: true`; install.ps1 rewrites the installed copy per server, and upgrade.ps1 never overwrites it. Register the service with `New-Service`, not `sc.exe create`: PowerShell 5.1 drops the embedded quotes, leaving an unquoted path with spaces (upgrade.ps1 repairs this). `-PublishDir` lets a server without the .NET 8 SDK use a build made elsewhere.
+
 Run as LocalSystem (or an admin account) so it can read/kill processes in other sessions and run `smp.exe`. One service per application-server node; only local processes are inspected. Logs go to the Windows Application event log (source `SampleManagerZombieReaper`; registering it needs admin, so non-elevated console runs silently skip it) and to a daily text file `logs\reaper-YYYYMMDD.log` next to the exe (`FileLogger.cs`, `Logging:File` section: `Directory`, `RetainDays`, default 30).
 
 ## Architecture
