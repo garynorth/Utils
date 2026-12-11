@@ -6,18 +6,25 @@ using Microsoft.Extensions.Options;
 namespace Utils;
 
 /// <summary>
-/// Scans for idle SampleManagerServerHost.exe processes and kills those that
-/// have been idle for the configured interval and have no live smp -users session.
+/// Scans for idle SampleManagerServerHost.exe processes and kills those that have been idle for
+/// the configured interval and have no live smp -users session. Each process is assigned to an
+/// instance by the folder its executable runs from; each instance has its own idle tracker and
+/// its own smp check, and processes outside every configured folder are never touched.
 /// </summary>
 public sealed class ReaperWorker : BackgroundService
 {
     private static readonly TimeSpan KillWaitTimeout = TimeSpan.FromSeconds(10);
 
     private readonly ReaperOptions m_Options;
+    private readonly List<InstanceSettings> m_Instances;
+    private readonly InstanceResolver m_Resolver;
+    private readonly Dictionary<string, IdleTracker> m_Trackers;
     private readonly ProcessSampler m_Sampler;
     private readonly SmpUsersClient m_Smp;
-    private readonly IdleTracker m_Tracker;
     private readonly ILogger<ReaperWorker> m_Logger;
+
+    // Processes outside every configured instance, already logged once.
+    private readonly HashSet<(int Pid, DateTime Start)> m_ReportedUnmatched = new();
 
     public ReaperWorker(
         IOptions<ReaperOptions> options,
@@ -27,19 +34,29 @@ public sealed class ReaperWorker : BackgroundService
         ILogger<ReaperWorker> logger)
     {
         m_Options = options.Value;
+        m_Instances = m_Options.ResolveInstances();
+        m_Resolver = new InstanceResolver(m_Instances);
+        m_Trackers = m_Instances.ToDictionary(
+            i => i.Name,
+            i => new IdleTracker(time, i.CpuThresholdMs, i.IoThresholdBytes),
+            StringComparer.OrdinalIgnoreCase);
         m_Sampler = sampler;
         m_Smp = smp;
         m_Logger = logger;
-        m_Tracker = new IdleTracker(time, m_Options.CpuThresholdMs, m_Options.IoThresholdBytes);
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         m_Logger.LogWarning(
-            "SampleManager zombie reaper starting. Process={Process}, Instance={Instance}, IdleInterval={Idle}, " +
-            "ScanInterval={Scan}, CpuThresholdMs={Cpu}, IoThresholdBytes={Io}, EnableKill={Kill}",
-            m_Options.ProcessName, m_Options.InstanceName, m_Options.IdleInterval, m_Options.ScanInterval,
-            m_Options.CpuThresholdMs, m_Options.IoThresholdBytes, m_Options.EnableKill);
+            "SampleManager zombie reaper starting. Process={Process}, ScanInterval={Scan}, Instances={Count}",
+            m_Options.ProcessName, m_Options.ScanInterval, m_Instances.Count);
+        foreach (InstanceSettings i in m_Instances)
+        {
+            m_Logger.LogWarning(
+                "Instance={Instance} ExeFolder={Folder} IdleInterval={Idle} CpuThresholdMs={Cpu} " +
+                "IoThresholdBytes={Io} EnableKill={Kill}",
+                i.Name, i.ExeFolder, i.IdleInterval, i.CpuThresholdMs, i.IoThresholdBytes, i.EnableKill);
+        }
 
         using var timer = new PeriodicTimer(m_Options.ScanInterval);
 
@@ -77,11 +94,54 @@ public sealed class ReaperWorker : BackgroundService
 
     private async Task ScanAsync(CancellationToken cancellationToken)
     {
-        m_Tracker.Update(m_Sampler.Sample(m_Options.ProcessName));
+        // Every instance gets a list, even an empty one, so its tracker forgets exited processes.
+        Dictionary<string, List<ProcessSample>> byInstance = m_Instances.ToDictionary(
+            i => i.Name, _ => new List<ProcessSample>(), StringComparer.OrdinalIgnoreCase);
+        var unmatchedSeen = new HashSet<(int, DateTime)>();
 
-        List<IdleProcess> idle = m_Tracker.GetIdle(m_Options.IdleInterval);
-        m_Logger.LogDebug("Scan: tracking {Tracked} process(es), {Idle} idle past the interval.",
-            m_Tracker.TrackedCount, idle.Count);
+        foreach (ProcessSample sample in m_Sampler.Sample(m_Options.ProcessName))
+        {
+            InstanceSettings? instance = m_Resolver.Resolve(sample.ImagePath);
+            if (instance != null)
+            {
+                byInstance[instance.Name].Add(sample);
+                continue;
+            }
+
+            var key = (sample.ProcessId, sample.StartTime);
+            unmatchedSeen.Add(key);
+            if (m_ReportedUnmatched.Add(key))
+            {
+                m_Logger.LogWarning(
+                    "Action=Ignored Process={Process} PID={Pid} Path={Path}: not in any configured instance's ExeFolder; it will not be touched.",
+                    m_Options.ProcessName, sample.ProcessId, sample.ImagePath ?? "(unknown)");
+            }
+        }
+        m_ReportedUnmatched.IntersectWith(unmatchedSeen);
+
+        foreach (InstanceSettings instance in m_Instances)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                await ScanInstanceAsync(instance, byInstance[instance.Name], cancellationToken);
+            }
+            catch (Exception e) when (e is not OperationCanceledException)
+            {
+                // Isolate instances: a failure in one must not stop the others.
+                m_Logger.LogError(e, "Scan failed for instance {Instance}.", instance.Name);
+            }
+        }
+    }
+
+    private async Task ScanInstanceAsync(InstanceSettings instance, List<ProcessSample> samples, CancellationToken cancellationToken)
+    {
+        IdleTracker tracker = m_Trackers[instance.Name];
+        tracker.Update(samples);
+
+        List<IdleProcess> idle = tracker.GetIdle(instance.IdleInterval);
+        m_Logger.LogDebug("Scan: Instance={Instance} tracking {Tracked} process(es), {Idle} idle past the interval.",
+            instance.Name, tracker.TrackedCount, idle.Count);
 
         if (idle.Count == 0)
             return;
@@ -89,11 +149,12 @@ public sealed class ReaperWorker : BackgroundService
         HashSet<int> activePids;
         try
         {
-            activePids = await m_Smp.GetActivePidsAsync(cancellationToken);
+            activePids = await m_Smp.GetActivePidsAsync(instance, cancellationToken);
         }
         catch (Exception e) when (e is not OperationCanceledException)
         {
-            m_Logger.LogWarning(e, "smp -users failed; no processes will be killed this scan.");
+            m_Logger.LogWarning(e, "smp -users failed for instance {Instance}; none of its processes will be killed this scan.",
+                instance.Name);
             return;
         }
 
@@ -103,15 +164,15 @@ public sealed class ReaperWorker : BackgroundService
 
             if (activePids.Contains(candidate.ProcessId))
             {
-                Report(candidate, "ActiveSession", LogLevel.Debug);
+                Report(instance, candidate, "ActiveSession", LogLevel.Debug);
                 continue;
             }
 
-            await HandleZombieAsync(candidate, cancellationToken);
+            await HandleZombieAsync(instance, candidate, cancellationToken);
         }
     }
 
-    private async Task HandleZombieAsync(IdleProcess candidate, CancellationToken cancellationToken)
+    private async Task HandleZombieAsync(InstanceSettings instance, IdleProcess candidate, CancellationToken cancellationToken)
     {
         Process process;
         try
@@ -120,7 +181,7 @@ public sealed class ReaperWorker : BackgroundService
         }
         catch (ArgumentException)
         {
-            Report(candidate, "AlreadyExited", LogLevel.Information);
+            Report(instance, candidate, "AlreadyExited", LogLevel.Information);
             return;
         }
 
@@ -130,19 +191,19 @@ public sealed class ReaperWorker : BackgroundService
             {
                 if (process.HasExited)
                 {
-                    Report(candidate, "AlreadyExited", LogLevel.Information);
+                    Report(instance, candidate, "AlreadyExited", LogLevel.Information);
                     return;
                 }
 
                 if (process.StartTime != candidate.StartTime)
                 {
-                    Report(candidate, "PidReused", LogLevel.Information);
+                    Report(instance, candidate, "PidReused", LogLevel.Information);
                     return;
                 }
 
-                if (!m_Options.EnableKill)
+                if (!instance.EnableKill)
                 {
-                    Report(candidate, "DryRun", LogLevel.Warning);
+                    Report(instance, candidate, "DryRun", LogLevel.Warning);
                     return;
                 }
 
@@ -150,17 +211,18 @@ public sealed class ReaperWorker : BackgroundService
                 HashSet<int> latest;
                 try
                 {
-                    latest = await m_Smp.GetActivePidsAsync(cancellationToken);
+                    latest = await m_Smp.GetActivePidsAsync(instance, cancellationToken);
                 }
                 catch (Exception e) when (e is not OperationCanceledException)
                 {
-                    m_Logger.LogWarning(e, "Final smp -users check failed for PID {Pid}; not killing.", candidate.ProcessId);
+                    m_Logger.LogWarning(e, "Final smp -users check failed for instance {Instance} PID {Pid}; not killing.",
+                        instance.Name, candidate.ProcessId);
                     return;
                 }
 
                 if (latest.Contains(candidate.ProcessId))
                 {
-                    Report(candidate, "ActiveSession", LogLevel.Information);
+                    Report(instance, candidate, "ActiveSession", LogLevel.Information);
                     return;
                 }
 
@@ -171,25 +233,25 @@ public sealed class ReaperWorker : BackgroundService
                 try
                 {
                     await process.WaitForExitAsync(waitCts.Token);
-                    Report(candidate, "Killed", LogLevel.Warning);
+                    Report(instance, candidate, "Killed", LogLevel.Warning);
                 }
                 catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
                 {
-                    Report(candidate, "KillRequested", LogLevel.Warning);
+                    Report(instance, candidate, "KillRequested", LogLevel.Warning);
                 }
             }
             catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception)
             {
-                m_Logger.LogError("Action=KillFailed PID={Pid} Start={Start:yyyy-MM-dd HH:mm:ss} IdleMinutes={Idle:F1}: {Message}",
-                    candidate.ProcessId, candidate.StartTime, candidate.IdleFor.TotalMinutes, e.Message);
+                m_Logger.LogError("Action=KillFailed Instance={Instance} PID={Pid} Start={Start:yyyy-MM-dd HH:mm:ss} IdleMinutes={Idle:F1}: {Message}",
+                    instance.Name, candidate.ProcessId, candidate.StartTime, candidate.IdleFor.TotalMinutes, e.Message);
             }
         }
     }
 
-    private void Report(IdleProcess candidate, string action, LogLevel level)
+    private void Report(InstanceSettings instance, IdleProcess candidate, string action, LogLevel level)
     {
         m_Logger.Log(level,
-            "Action={Action} Process={Process} PID={Pid} Start={Start:yyyy-MM-dd HH:mm:ss} IdleMinutes={Idle:F1}",
-            action, m_Options.ProcessName, candidate.ProcessId, candidate.StartTime, candidate.IdleFor.TotalMinutes);
+            "Action={Action} Instance={Instance} Process={Process} PID={Pid} Start={Start:yyyy-MM-dd HH:mm:ss} IdleMinutes={Idle:F1}",
+            action, instance.Name, m_Options.ProcessName, candidate.ProcessId, candidate.StartTime, candidate.IdleFor.TotalMinutes);
     }
 }

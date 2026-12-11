@@ -21,16 +21,19 @@ public sealed partial class SmpUsersClient
         m_Options = options.Value;
     }
 
-    /// <summary>Throws if smp fails or times out; callers must then kill nothing.</summary>
-    public async Task<HashSet<int>> GetActivePidsAsync(CancellationToken cancellationToken)
+    /// <summary>
+    /// Returns the foreground session PIDs of one instance, using that instance's own smp.exe.
+    /// Throws if smp fails or times out; callers must then kill nothing for that instance.
+    /// </summary>
+    public async Task<HashSet<int>> GetActivePidsAsync(InstanceSettings instance, CancellationToken cancellationToken)
     {
-        string arguments = "-users -instance " + QuoteArgument(m_Options.InstanceName);
-        CommandResult result = await RunProcessAsync(m_Options.SmpExePath, arguments, m_Options.SmpTimeout, cancellationToken);
+        string arguments = "-users -instance " + QuoteArgument(instance.Name);
+        CommandResult result = await RunProcessAsync(instance.SmpExePath, arguments, m_Options.SmpTimeout, cancellationToken);
 
         if (result.ExitCode != 0)
         {
             throw new InvalidOperationException(
-                $"smp -users failed. ExitCode={result.ExitCode}. {result.StdErr.Trim()}");
+                $"smp -users -instance {instance.Name} failed. ExitCode={result.ExitCode}. {result.StdErr.Trim()}");
         }
 
         return ParseActivePids(result.StdOut, ProcessExists);

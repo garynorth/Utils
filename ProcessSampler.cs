@@ -4,11 +4,11 @@ using Microsoft.Extensions.Logging;
 
 namespace Utils;
 
-/// <summary>One point-in-time reading of a process's activity counters.</summary>
-public sealed record ProcessSample(int ProcessId, DateTime StartTime, TimeSpan CpuTime, ulong IoBytes);
+/// <summary>One point-in-time reading of a process's activity counters and its full executable path.</summary>
+public sealed record ProcessSample(int ProcessId, DateTime StartTime, TimeSpan CpuTime, ulong IoBytes, string? ImagePath = null);
 
 /// <summary>
-/// Reads CPU time and I/O counters for every local process with a given name.
+/// Reads CPU time, I/O counters and executable path for every local process with a given name.
 /// </summary>
 public sealed partial class ProcessSampler
 {
@@ -39,7 +39,8 @@ public sealed partial class ProcessSampler
                     process.Id,
                     process.StartTime,
                     process.TotalProcessorTime,
-                    GetIoBytes(process)));
+                    GetIoBytes(process),
+                    GetImagePath(process)));
             }
             catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception)
             {
@@ -65,6 +66,22 @@ public sealed partial class ProcessSampler
         return counters.ReadTransferCount + counters.WriteTransferCount + counters.OtherTransferCount;
     }
 
+    /// <summary>
+    /// Full Win32 path of the process executable. Uses QueryFullProcessImageName, which needs only
+    /// limited query rights and works across sessions, unlike Process.MainModule.
+    /// </summary>
+    private static unsafe string GetImagePath(Process process)
+    {
+        char[] buffer = new char[1024];
+        uint size = (uint)buffer.Length;
+        fixed (char* p = buffer)
+        {
+            if (!QueryFullProcessImageName(process.SafeHandle, 0, p, ref size))
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        }
+        return new string(buffer, 0, (int)size);
+    }
+
     private static int SafeId(Process process)
     {
         try { return process.Id; }
@@ -86,4 +103,9 @@ public sealed partial class ProcessSampler
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool GetProcessIoCounters(
         Microsoft.Win32.SafeHandles.SafeProcessHandle hProcess, out IoCounters lpIoCounters);
+
+    [LibraryImport("kernel32.dll", EntryPoint = "QueryFullProcessImageNameW", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static unsafe partial bool QueryFullProcessImageName(
+        Microsoft.Win32.SafeHandles.SafeProcessHandle hProcess, uint dwFlags, char* lpExeName, ref uint lpdwSize);
 }
